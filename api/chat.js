@@ -43,12 +43,59 @@ ${wineCatalog}
 </catalog>
 `;
 
-const CANDIDATE_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-3.8-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-3.0-flash',
-];
+async function callGeminiModel(model, apiKey, contents) {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents,
+        generationConfig: {
+          temperature: 0.4,
+          maxOutputTokens: 600,
+        },
+      }),
+    }
+  );
+  const data = await response.json();
+  return { response, data };
+}
+
+async function getFallbackModels(apiKey) {
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
+    );
+    const json = await res.json();
+    const models = (json.models || [])
+      .filter(
+        (m) =>
+          m.supportedGenerationMethods?.includes('generateContent') &&
+          m.name.includes('gemini') &&
+          !/(embedding|imagen|veo|tts|audio|robotics|computer-use|deep-research|aqa|image)/i.test(
+            m.name
+          )
+      )
+      .map((m) => m.name.replace('models/', ''))
+      .filter((name) => name !== 'gemini-3.8-flash');
+
+    models.sort((a, b) => {
+      const rank = (n) => {
+        if (n.includes('lite')) return 1;
+        if (n.includes('flash')) return 2;
+        if (n.includes('pro')) return 3;
+        return 4;
+      };
+      return rank(a) - rank(b);
+    });
+
+    return models.slice(0, 3);
+  } catch {
+    return [];
+  }
+}
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -57,7 +104,6 @@ export default async function handler(req, res) {
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    console.error('Missing GEMINI_API_KEY');
     return res.status(500).json({ error: 'GEMINI_API_KEY not configured' });
   }
 
@@ -69,47 +115,36 @@ export default async function handler(req, res) {
       parts: [{ text: msg.text }],
     }));
 
-    let lastStatus = 500;
-    let lastError = 'Error calling Gemini API';
+    let { response, data } = await callGeminiModel(
+      'gemini-3.8-flash',
+      apiKey,
+      contents
+    );
 
-    for (const model of CANDIDATE_MODELS) {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: SYSTEM_PROMPT }] },
-            contents,
-            generationConfig: {
-              temperature: 0.4,
-              maxOutputTokens: 600,
-            },
-          }),
-        }
-      );
-
-      const data = await response.json();
-
-      if (response.ok) {
-        const reply =
-          data.candidates?.[0]?.content?.parts?.[0]?.text ||
-          'Sorry, I could not generate a response. Please try again.';
-        return res.status(200).json({ reply });
-      }
-
-      lastStatus = response.status;
-      lastError = data.error?.message || 'Error calling Gemini API';
-      console.error(`Model ${model} failed (${lastStatus}):`, lastError);
-
-      if (![503, 429, 404].includes(response.status)) {
-        break;
+    if (!response.ok && [503, 429, 404].includes(response.status)) {
+      const fallbacks = await getFallbackModels(apiKey);
+      for (const fallbackModel of fallbacks) {
+        ({ response, data } = await callGeminiModel(
+          fallbackModel,
+          apiKey,
+          contents
+        ));
+        if (response.ok) break;
       }
     }
 
-    return res.status(lastStatus).json({ error: lastError });
+    if (!response.ok) {
+      return res.status(response.status).json({
+        error: data.error?.message || 'Error calling Gemini API',
+      });
+    }
+
+    const reply =
+      data.candidates?.[0]?.content?.parts?.[0]?.text ||
+      'Sorry, I could not generate a response. Please try again.';
+
+    return res.status(200).json({ reply });
   } catch (error) {
-    console.error('Server error:', error);
     return res.status(500).json({ error: 'Internal server error' });
   }
 }
